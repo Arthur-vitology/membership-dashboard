@@ -550,22 +550,6 @@
 const KLANTEN_URL = 'https://script.google.com/macros/s/AKfycbwfdjead-ruKvHJBveMEMiFHerbC8NKeSBybu5KmOdWz4RlD1Y0IyDNRd_nBqhPaeyu/exec';
 const FACTUREN_URL = 'https://script.google.com/macros/s/AKfycby8SuLHN1_AflE5F40nW3dH4pEwQO5-K7KugZlVw9ge7VyLWYJ1tbB1LPIXCAcue9GMIg/exec';
 
-const POINTS = {
-  'Vitologist Explorer': 0.5,
-  'Vitologist Explorer Flex': 0.5,
-  'Vitologist Explorer (6 maanden)': 0.5,
-  'Vitologist PRO': 2,
-  'Vitologist Pro': 2,
-  'Vitologist PRO Flex': 2,
-  'Vitologist PRO (6 maanden)': 2,
-  'Vitologist VIP': 3,
-  'Vitologist VIP Flex': 3,
-  'Vitologist VIP (6 maanden)': 3,
-  'Vitologist ALL-IN': 5,
-  'Vitologist ALL-IN Flex': 5,
-  'Vitologist ALL-IN (6 maanden)': 5,
-};
-
 // Default targets voor een maand (fallback als niets opgeslagen staat).
 // De gebruiker kan per maand overschrijven via de input in het dashboard;
 // die overschrijvingen leven in localStorage onder 'vitology-target-YYYY-MM'.
@@ -641,12 +625,18 @@ function currentMonthKey() {
 
 function toTier(name) {
   if (!name) return null;
+  if (String(name).toUpperCase().includes('TEST')) return null; // testfacturen negeren
   if (name.includes('Explorer')) return 'Explorer';
   if (name.includes('PRO') || name === 'Vitologist Pro') return 'PRO';
   if (name.includes('VIP')) return 'VIP';
   if (name.includes('ALL-IN')) return 'All-IN';
   return null;
 }
+
+// Punten op basis van tier i.p.v. exacte abonnementsnaam, zodat varianten
+// zoals "Vitologist PRO (6 maanden) NO SEPA" ook correct tellen.
+const TIER_POINTS = { 'Explorer': 0.5, 'PRO': 2, 'VIP': 3, 'All-IN': 5 };
+function ptsOf(name) { return TIER_POINTS[toTier(name)] || 0; }
 
 function tierRank(name) {
   const map = { 'Explorer': 1, 'PRO': 2, 'VIP': 3, 'All-IN': 4 };
@@ -687,7 +677,37 @@ async function fetchData() {
     fetch(KLANTEN_URL).then(r => r.json()),
     fetch(FACTUREN_URL).then(r => r.json()),
   ]);
-  return { klanten: k, facturen: f, fetchMs: Date.now() - t0 };
+  checkFacturenColumns(f);
+  return { klanten: k, facturen: normalizeFacturen(f), fetchMs: Date.now() - t0 };
+}
+
+// Facturen-sheet levert Nederlandse kolomnamen; mappen naar interne velden.
+// Engelse namen blijven als fallback werken.
+function normalizeFacturen(rows) {
+  return (rows || []).map(r => ({
+    location: r['Locatie'] ?? r.location,
+    subscription: r['Abonnement'] ?? r.subscription,
+    memberId: r['Lid-ID'] ?? r.memberId,
+    subscriptionStartPeriod: r['Begin periode'] ?? r.subscriptionStartPeriod,
+    invoiceDate: r['Factuurdatum'] ?? r.invoiceDate,
+    memberName: r['Lid'] ?? r.memberName,
+    memberEmail: r['E-mail'] ?? r.memberEmail,
+  }));
+}
+
+// Luid waarschuwen als de kolommen van de facturen-sheet veranderen,
+// in plaats van stil 0 upgrades/downgrades te tonen.
+function checkFacturenColumns(rows) {
+  if (!rows || !rows.length) return;
+  const r = rows[0];
+  const required = [['Lid-ID','memberId'], ['Abonnement','subscription'], ['Locatie','location']];
+  const missing = required.filter(([nl, en]) => !(nl in r) && !(en in r)).map(([nl]) => nl);
+  if (!missing.length) return;
+  const banner = document.createElement('div');
+  banner.style.cssText = 'background:#b3261e;color:#fff;padding:12px 16px;font-weight:600;text-align:center;position:sticky;top:0;z-index:9999';
+  banner.textContent = 'Let op: facturen-sheet mist kolom(men) ' + missing.join(', ') +
+    ' — upgrades, downgrades en starters uit facturen kloppen niet.';
+  document.body.prepend(banner);
 }
 
 // =============================================================================
@@ -713,7 +733,7 @@ function compute(data) {
     const v = mapLoc(r['Vestiging']);
     if (t) {
       tierCount[t]++;
-      tierPoints[t] += (POINTS[r['Abo actueel']] || 0);
+      tierPoints[t] += (ptsOf(r['Abo actueel']));
       if (v && tierByVest[v]) tierByVest[v][t]++;
     }
   });
@@ -728,7 +748,7 @@ function compute(data) {
     const v = mapLoc(r['Vestiging']);
     if (!v) return;
     vestCount[v]++;
-    vestPoints[v] += (POINTS[r['Abo actueel']] || 0);
+    vestPoints[v] += (ptsOf(r['Abo actueel']));
   });
 
   // --- Events opbouwen (met vestiging-tag) ---
@@ -744,7 +764,7 @@ function compute(data) {
     if (!dStart) return;
     const email = (r['Mail'] || '').toLowerCase().trim();
     const nkey = nameKey(r['Voornaam'], r['Achternaam']);
-    const pts = POINTS[r['Abo bij instap']] || 0;
+    const pts = ptsOf(r['Abo bij instap']);
     const loc = mapLoc(r['Vestiging']);
     const ev = {
       type: 'new',
@@ -773,7 +793,7 @@ function compute(data) {
       email: (r['Mail'] || '').toLowerCase().trim(),
       date: dStop,
       abo,
-      pts: POINTS[abo] || 0,
+      pts: ptsOf(abo),
       source: 'klantenlijst',
       location: loc,
     });
@@ -791,7 +811,7 @@ function compute(data) {
     if (!d) return;
     if (!invoicesByMember[f.memberId]) invoicesByMember[f.memberId] = [];
     invoicesByMember[f.memberId].push({
-      date: d, sub, rank: tierRank(sub), pts: POINTS[sub] || 0,
+      date: d, sub, rank: tierRank(sub), pts: ptsOf(sub),
       name: f.memberName || '',
       email: (f.memberEmail || '').toLowerCase().trim(),
       location: loc,
